@@ -631,10 +631,9 @@ fn extract_bundled_postgresql(installation_dir: &PathBuf, pg_version: &str) -> R
         tracing::debug!("PostgreSQL already extracted at {}", version_dir.display());
     }
 
-    // Put the bundle's lib/ first on the loader path for initdb, postgres,
-    // pg_ctl and psql.
-    #[cfg(target_os = "linux")]
-    prepend_lib_dir_to_ld_library_path(&version_dir.join("lib"));
+    // The bundle's binaries and libraries find lib/ through their RUNPATH
+    // ($ORIGIN/../lib). Never put lib/ on LD_LIBRARY_PATH: the /bin/sh that
+    // initdb and pg_ctl start would then load the bundle's libreadline.
 
     // Final guard: if any required .so is still unresolved, surface a clear
     // error instead of letting initdb / postgres start with a confusing
@@ -646,39 +645,6 @@ fn extract_bundled_postgresql(installation_dir: &PathBuf, pg_version: &str) -> R
         println!("PostgreSQL {} extracted successfully.", pg_version);
     }
     Ok(version_dir)
-}
-
-/// Walk up from a `bin/psql` path to the version-specific install dir and put
-/// its lib/ on LD_LIBRARY_PATH. Used by `pg0 psql`.
-#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
-fn ensure_runtime_libs_for_psql(psql_path: &Path) -> Result<(), CliError> {
-    #[cfg(target_os = "linux")]
-    if let Some(version_dir) = psql_path.parent().and_then(|p| p.parent()) {
-        prepend_lib_dir_to_ld_library_path(&version_dir.join("lib"));
-    }
-    Ok(())
-}
-
-/// Prepend `lib_dir` to the process LD_LIBRARY_PATH so that subprocesses
-/// (initdb, postgres, pg_ctl, psql) find the bundled libs first. Existing
-/// entries are preserved.
-#[cfg(target_os = "linux")]
-fn prepend_lib_dir_to_ld_library_path(lib_dir: &Path) {
-    let lib_dir_s = lib_dir.to_string_lossy().to_string();
-    let new = match std::env::var("LD_LIBRARY_PATH") {
-        Ok(existing) if !existing.is_empty() => {
-            // Avoid duplicating ourselves on repeat calls.
-            if existing
-                .split(':')
-                .any(|p| p == lib_dir_s)
-            {
-                return;
-            }
-            format!("{}:{}", lib_dir_s, existing)
-        }
-        _ => lib_dir_s,
-    };
-    std::env::set_var("LD_LIBRARY_PATH", new);
 }
 
 /// Check that the postgres binary can find all required shared libraries.
@@ -1372,9 +1338,6 @@ fn is_database_healthy(info: &InstanceInfo) -> bool {
         Ok(path) => path,
         Err(_) => return false,
     };
-    if ensure_runtime_libs_for_psql(&psql_path).is_err() {
-        return false;
-    }
 
     let output = process::Command::new(psql_path)
         // Avoid user psql configuration and fail instead of prompting if the
@@ -1418,10 +1381,6 @@ fn psql(name: String, args: Vec<String>) -> Result<(), CliError> {
     }
 
     let psql_path = find_psql_binary(&info.installation_dir)?;
-    // psql is dynamic-linked against the same libxml2/libicu as postgres, so
-    // make sure subprocess can find the bundled libs even when this command is
-    // invoked against an instance that another `pg0 start` already extracted.
-    ensure_runtime_libs_for_psql(&psql_path)?;
 
     // Build connection URI
     let uri = format!(
@@ -1576,9 +1535,6 @@ fn install_extension(instance_name: String, extension_name: String) -> Result<()
     // Build Settings for the extension installer
     // The installation_dir needs to point to the version-specific directory
     let version_install_dir = info.installation_dir.join(&pg_version);
-    // Put the bundle's lib/ on the loader path before pg_config / pg_ctl run.
-    #[cfg(target_os = "linux")]
-    prepend_lib_dir_to_ld_library_path(&version_install_dir.join("lib"));
     let settings = Settings {
         version: version_req.clone(),
         port: info.port,
